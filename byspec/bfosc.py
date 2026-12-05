@@ -23,7 +23,8 @@ from .onedarray import (iterative_savgol_filter, get_simple_ccf,
 from .visual import plot_image_with_hist
 
 from .common import (FOSCReducer, find_longslit_wavelength,
-                     find_distortion, find_echelle_wavelength)
+                     find_distortion, find_echelle_wavelength,
+                     get_echelle_spectype)
 
 def print_wrapper(string, item):
     """A wrapper for obslog printing
@@ -1050,20 +1051,8 @@ class BFOSC(FOSCReducer):
 
         #wave_result = self.echelle_wave[calib_fileid]
 
-        # define dtype of 1-d spectra
-        types = [
-                ('aperture',   np.int16),
-                ('order',      np.int16),
-                ('x',          (np.float32, nx)),
-                ('y',          (np.float32, nx)),
-                ('wavelength', (np.float64, nx)),
-                ('flux',       (np.float32, nx)),
-                ('error',      (np.float32, nx)),
-                ('background', (np.float32, nx)),
-                ('mask',       (np.int32,   nx)),
-                ]
-        names, formats = list(zip(*types))
-        echelle_spectype = np.dtype({'names': names, 'formats': formats})
+        # get datatype of echelle spectra
+        echelle_spectype = get_echelle_spectype(nx)
 
         # extract 1d sepectra
 
@@ -1124,17 +1113,9 @@ class BFOSC(FOSCReducer):
         self.echelle_arclamp = {}
 
         nx = list(self.echelle_sens.values())[0].shape[1]
-        # define dtype of 1-d spectra
-        types = [
-                ('aperture',   np.int16),
-                ('order',      np.int16),
-                ('points',     np.int16),
-                ('wavelength', (np.float64, nx)),
-                ('flux',       (np.float32, nx)),
-                ('mask',       (np.int32,   nx)),
-                ]
-        names, formats = list(zip(*types))
-        wlcalib_spectype = np.dtype({'names': names, 'formats': formats})
+
+        # get datatype of echelle spectra
+        echelle_spectype = get_echelle_spectype(nx)
 
         for logitem in self.logtable:
 
@@ -1179,15 +1160,19 @@ class BFOSC(FOSCReducer):
                 spec = (data*mask).sum(axis=0)
 
                 # pack to table
-                row = (aper, 0, spec.size,
-                        np.zeros(nx, dtype=np.float64), # wavelength
-                        spec,                           # flux
-                        np.zeros(nx, dtype=np.int16),   # mask
+                row = (aper, 0,
+                       allx,                            # x
+                       cen_lst,                         # y
+                       np.zeros(nx, dtype=np.float64),  # wavelength
+                       spec,                            # flux
+                       np.zeros(nx, dtype=np.float32),  # error
+                       np.zeros(nx, dtype=np.float32),  # background
+                       np.zeros(nx, dtype=np.int16),    # mask
                        )
                 spec_lst.append(row)
                 aper += 1
 
-            spec_lst = np.array(spec_lst, dtype=wlcalib_spectype)
+            spec_lst = np.array(spec_lst, dtype=echelle_spectype)
             
             hdulst = fits.HDUList([fits.PrimaryHDU(header=header),
                                    fits.BinTableHDU(data=spec_lst),

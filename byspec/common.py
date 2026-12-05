@@ -1,6 +1,7 @@
 import os
-
 from pathlib import Path
+from typing import Optional
+
 import numpy as np
 from astropy.table import Table
 from astropy.time import Time
@@ -14,24 +15,33 @@ import matplotlib.ticker as tck
 from .imageproc import combine_images
 from .onedarray import gengaussian, get_simple_ccf
 from .regression import polyfit2d, polyval2d
+from .obslog import ObslogTable
 
 class FOSCReducer(object):
     
     def __init__(self, **kwargs):
 
+        rawpath = kwargs.get('raw_path')
+        figpaht = kwargs.get('fig_path')
+        midpath = kwargs.get('mid_path')
+        odspath = kwargs.get('ods_path')
+
+
         rawdata_path = kwargs.pop('rawdata_path', None)
-        if rawdata_path is not None and os.path.exists(rawdata_path):
+        if rawdata_path is not None:
+            rawdata_path = Path(rawdata_path).expanduser().resolve()
             self.set_rawdata_path(rawdata_path)
 
         reduction_path = kwargs.pop('reduction_path', './')
         if reduction_path is not None:
+            reduction_path = Path(reduction_path).expanduser().resolve()
             self.set_reduction_path(reduction_path)
+
 
         obslogfile = kwargs.pop('obslog', None)
         if obslogfile is not None and os.path.exists(obslogfile):
             self.obslogfile = obslogfile
             self.read_obslog(obslogfile)
-
 
 
     def set_rawdata_path(self, rawdata_path):
@@ -60,7 +70,9 @@ class FOSCReducer(object):
         #self.sens_file = os.path.join(self.reduction_path, 'sens.fits')
 
     def read_obslog(self, filename):
-        self.logtable = Table.read(filename,
+        #self.logtable = Table.read(filename,
+        #                    format='ascii.fixed_width_two_line')
+        self.logtable = ObslogTable.read(filename,
                             format='ascii.fixed_width_two_line')
         print(self.logtable)
 
@@ -880,7 +892,8 @@ def find_cross_order_shift(spec, ref_spec, shift_lst, ordshift_range):
 
 def find_echelle_wavelength(spec, ref_spec, shift_range, linelist,
         ordshift_range=(-2,2),
-        window=15, xdeg=4, ydeg=4, clipping=3, q_threshold=10):
+        window=15, halfwidth = None,
+                            xdeg=4, ydeg=4, clipping=3, q_threshold=10):
     
     def errfunc(p, x, y, fitfunc):
         return y - fitfunc(p, x)
@@ -909,10 +922,10 @@ def find_echelle_wavelength(spec, ref_spec, shift_range, linelist,
     nrow, ncol = 6, 7       # the number of sub-axes in every figure
     count_line = 0  # fitting counter
 
-    fig_sol = plt.figure(dpi=200, figsize=(10,5))
-    axsol = fig_sol.add_axes([0.08, 0.10, 0.42, 0.85])
-    axresx = fig_sol.add_axes([0.58, 0.57, 0.4, 0.38])
-    axresy = fig_sol.add_axes([0.58, 0.10, 0.4, 0.38])
+    fig_sol = plt.figure(dpi=150, figsize=(16,9))
+    axsol = fig_sol.add_axes([0.06, 0.08, 0.46, 0.85])
+    axresx = fig_sol.add_axes([0.58, 0.55, 0.4, 0.38])
+    axresy = fig_sol.add_axes([0.58, 0.08, 0.4, 0.38])
 
     for irow in np.arange(len(spec)):
         irow2 = irow + oshift
@@ -983,7 +996,8 @@ def find_echelle_wavelength(spec, ref_spec, shift_range, linelist,
             p0.append(3.5)
             p0.append(line['pixel'])
 
-            lower_bounds = [-np.inf, 0,      0.5, 0.1, i1]
+            #              [big,     A,     alpha,beta, center]
+            lower_bounds = [-np.inf, 0,      0.5,   2, i1]
             upper_bounds = [np.inf,  np.inf, 20,   20, i2]
 
             fitres = opt.least_squares(errfunc, p0,
@@ -992,11 +1006,21 @@ def find_echelle_wavelength(spec, ref_spec, shift_range, linelist,
             )
 
             param = fitres['x']
+            A, alpha, beta, center = param[1:5]
+            fwhm = 2*alpha*np.power(np.log(2), 1/beta)
 
             # now run a second round by adjusting the center
             ic = param[4]
             cint1 = int(round(ic))
-            i1, i2 = cint1 - hwin, cint1 + hwin+1
+
+            if halfwidth is None:
+                i1, i2 = cint1 - hwin, cint1 + hwin+1
+            else:
+                i1 = ic - halfwidth*fwhm
+                i2 = ic + halfwidth*fwhm
+                i1 = int(i1)
+                i2 = int(i2)+1
+
             i1 = max(i1, 0)
             i2 = min(i2, n-1)
             xdata = np.arange(i1, i2)
@@ -1008,7 +1032,8 @@ def find_echelle_wavelength(spec, ref_spec, shift_range, linelist,
             p0.append(param[3])
             p0.append(ic)
             # set lower and upper bounds
-            lower_bounds = [-np.inf, 0,      0.5, 0.1, i1]
+            #              [big,     A,     alpha,beta, center]
+            lower_bounds = [-np.inf, 0,      0.5,   2, i1]
             upper_bounds = [np.inf,  np.inf, 20,   20, i2]
 
             # fit
@@ -1218,3 +1243,26 @@ def find_echelle_wavelength(spec, ref_spec, shift_range, linelist,
             'fig_fitlbl': fig_lbl_lst,
             'fig_ccf': fig_ccf,
             }
+
+
+def get_echelle_spectype(nx):
+    """ Return the datatype for storaging the 1-D echelle spectra.
+
+    Args:
+        nx (int): Number of data points per order.
+
+    """
+    # define dtype of 1-d spectra
+    types = [
+            ('aperture',   np.int16),
+            ('order',      np.int16),
+            ('x',          (np.float32, nx)),
+            ('y',          (np.float32, nx)),
+            ('wavelength', (np.float64, nx)),
+            ('flux',       (np.float32, nx)),
+            ('error',      (np.float32, nx)),
+            ('background', (np.float32, nx)),
+            ('mask',       (np.int32,   nx)),
+            ]
+    names, formats = list(zip(*types))
+    return np.dtype({'names': names, 'formats': formats})
