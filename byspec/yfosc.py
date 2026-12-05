@@ -7,6 +7,7 @@ import numpy as np
 import scipy.signal as sg
 import scipy.interpolate as intp
 import scipy.optimize as opt
+from scipy.ndimage.filters import median_filter
 from astropy.table import Table
 import astropy.io.fits as fits
 
@@ -15,12 +16,16 @@ import matplotlib.ticker as tck
 #from mpl_toolkits import mplot3d
 
 from .utils import get_file
+from .imageproc import combine_images, savgol_filter_2d
 from .imageproc import combine_images
 from .onedarray import (iterative_savgol_filter, get_simple_ccf,
                         gaussian, gengaussian,
-                        find_shift_ccf)
+                        find_shift_ccf,
+                        get_local_minima)
 from .common import (FOSCReducer, find_distortion,
-                     find_longslit_wavelength)
+                     find_longslit_wavelength,
+                     find_echelle_wavelength,
+                     get_echelle_spectype)
 
 def print_wrapper(string, item):
     """A wrapper for obslog printing
@@ -73,15 +78,19 @@ def make_obslog(path, display=True):
     if display:
         print(head_str)
 
-    fn_pattern = 'ljg2m401\-yf01\-(\d{8}\-\d{4}\-[a-z]\d{2})\.fits\.fz'
+    fn_pattern = 'ljg2m401\-yf01\-(\d{8}\-\d{4}\-[a-z]\d{2})\.fits'
 
     for fname in sorted(os.listdir(path)):
         if not (fname.endswith('.fits') or fname.endswith('.fits.fz')):
             continue
         filename = os.path.join(path, fname)
         hdulst = fits.open(filename)
-        head = hdulst[1].header
-        data = hdulst[1].data
+        if len(hdulst)==1:
+            head = hdulst[0].header
+            data = hdulst[0].data
+        elif len(hdulst)==2:
+            head = hdulst[1].header
+            data = hdulst[1].data
         hdulst.close()
 
         # get fileid
@@ -184,9 +193,12 @@ def trim_rawdata(data):
     if (ny, nx)==(4612, 2148):
         #y1, y2 = 1900, 4300
         y1, y2 = 1650, 4250
+        # rows after trim: y2 - y1 = 2600
         return data[y1:y2, :]
     else:
-        raise ValueError
+        y1, y2 = 1650, 4250
+        return data[y1:y2, :]
+        #raise ValueError
 
 def trim_longslit(data):
     """Trim"""
@@ -622,9 +634,10 @@ class YFOSC(FOSCReducer):
 
                 data_lst = []
                 for logitem in item_lst:
+                    print(logitem['fileid'], logitem['datatype'])
                     filename = self.fileid_to_filename(logitem['fileid'])
                     data = fits.getdata(filename)
-                    data = trim_rawdata(data)
+                    #data = trim_rawdata(data)
                     data = correct_overscan(data)
                     data_lst.append(data)
                 data_lst = np.array(data_lst)
@@ -687,10 +700,11 @@ class YFOSC(FOSCReducer):
                 for logitem in item_lst:
                     filename = self.fileid_to_filename(logitem['fileid'])
                     data = fits.getdata(filename)
-                    data = trim_rawdata(data)
                     data = correct_overscan(data)
                     ccdconf = self.get_ccdconf(logitem)
                     data = data - self.bias[ccdconf]
+
+                    data = trim_rawdata(data)
                     data_lst.append(data)
                 data_lst = np.array(data_lst)
                 
@@ -810,7 +824,7 @@ class YFOSC(FOSCReducer):
                             fileid, ifig+1)
                     figfilename = os.path.join(self.reduction_path, figname)
                     fig_lbl.savefig(figfilename)
-                    plt.close(fig_lbl)
+                plt.close(fig_lbl)
 
             # save wavelength solution figure
             # add title
@@ -949,7 +963,11 @@ class YFOSC(FOSCReducer):
                 continue
 
             # trim the image
-            data = flat_data[:, 200:-800]
+            # 2023 data:
+            #data = flat_data[:, 200:-800]
+            # 2026 data:
+            data = flat_data[:, 900:-100]
+
 
             # find the apertures
             result = find_echelle_apertures(data, 
@@ -971,6 +989,426 @@ class YFOSC(FOSCReducer):
 
             self.echelle_coeff_lst[conf] = coeff_lst
             self.echelle_goodmask[conf] = goodmask
+
+    def get_echelle_sens(self):
+
+        self.echelle_sens = {}
+        for conf, flat_data in self.flat.items():
+            if conf[0] != 'echelle':
+                continue
+
+            conf_string = self.get_conf_string(conf)
+
+            echelle_coeff_lst = self.echelle_coeff_lst[conf]
+            echelle_goodmask  = self.echelle_goodmask[conf]
+
+            # trim the image
+            # 2023 data:
+            #data = flat_data[:, 200:-800]
+            # 2026 data:
+            data = flat_data[:, 900:-100]
+
+            data = data.T
+            ny, nx = data.shape
+            allx = np.arange(nx)
+            ally = np.arange(ny)
+
+            yy, xx = np.mgrid[:ny:, :nx:]
+            sensmap = np.ones_like(data, dtype=np.float32)
+
+            allmask = np.zeros_like(data, dtype=bool)
+            for iorder, coeff in enumerate(echelle_coeff_lst):
+                win = 14
+            
+                cen_lst = np.polyval(coeff, allx)
+                
+                mask = (yy<cen_lst+win)*(yy>cen_lst-win)
+                allmask += (yy<cen_lst+win+5)*(yy>cen_lst-win-5)
+
+                # skip ghost orders
+                if not echelle_goodmask[iorder]:
+                    continue
+
+                spec = (data*mask).sum(axis=0)/(win*2)
+
+                m = np.ones_like(spec, dtype=bool)
+                m2 = (cen_lst>0)*(cen_lst<ny)
+
+                for i in range(3):
+                    m = m*m2
+                    coeff = np.polyfit(allx[m]/nx, np.log(spec[m]), deg=7)
+
+                    res_lst = np.zeros(nx)
+                    res_lst[m] = np.log(spec[m]) - np.polyval(coeff, allx[m]/nx)
+                    std = res_lst[m].std()
+                    newm = (res_lst > -3*std) * (res_lst < 3*std)
+                    if newm.sum()==m.sum():
+                        break
+                    m = newm
+                spec_sm = np.zeros(nx)
+                spec_sm[m2] = np.exp(np.polyval(coeff, allx/nx)[m2])
+
+                minidx, minvalue = get_local_minima(spec_sm, window=31)
+
+                smooth_2d = np.tile(spec_sm, ny).reshape(ny, -1)
+                negmask = smooth_2d<=0
+                smooth_2d[negmask] = data[negmask]
+                # mask is a 2-D mask array
+                sensmap[mask] = (data/smooth_2d)[mask]
+                #sensmap[mask] = (data/smooth_2d)[mask]
+        #sensmap[:,m2][mask[:,m2]] = (data[:, m2]/smooth_2d)
+
+            fits.writeto('sens_{}.fits'.format(conf_string),
+                         sensmap, overwrite=True)
+
+            self.echelle_sens[conf] = sensmap
+
+    def extract_echelle_lamp(self):
+
+        self.echelle_arclamp = {}
+
+        nx = list(self.echelle_sens.values())[0].shape[1]
+
+        # get datatype of echelle spectra
+        echelle_spectype = get_echelle_spectype(nx)
+
+        for logitem in self.logtable:
+
+            if logitem['mode'] != 'echelle':
+                continue
+
+            if logitem['datatype'] != 'LAMP':
+                continue
+
+            ccdconf = self.get_ccdconf(logitem)
+            conf = self.get_conf(logitem)
+
+            fileid = logitem['fileid']
+            filename = self.fileid_to_filename(fileid)
+            data, header = fits.getdata(filename, header=True)
+            data = correct_overscan(data)
+
+            data = data - self.bias[ccdconf]
+
+            # trim the image
+            # 2023 data:
+            #data = data[:, 200:-800]
+            # 2026 data:
+            data = data[:, 900:-100]
+
+            # trim again
+            data = data[1650:4250, :]
+
+            # rotate image
+            data = data.T
+
+            data = data / self.echelle_sens[conf]
+
+            ny, nx = data.shape
+            allx = np.arange(nx)
+            yy, xx = np.mgrid[:ny:, :nx:]
+
+            echelle_coeff_lst = self.echelle_coeff_lst[conf]
+            echelle_goodmask  = self.echelle_goodmask[conf]
+
+            spec_lst = []
+            aper = 0
+            for iorder, coeff in enumerate(echelle_coeff_lst):
+                win = 14
+                if not echelle_goodmask[iorder]:
+                    continue
+                cen_lst = np.polyval(coeff, allx)
+                mask = (yy<cen_lst+win)*(yy>cen_lst-win)
+                spec = (data*mask).sum(axis=0)
+
+                # pack to table
+                row = (aper, 0,
+                       allx,                            # x
+                       cen_lst,                         # y
+                       np.zeros(nx, dtype=np.float64),  # wavelength
+                       spec,                            # flux
+                       np.zeros(nx, dtype=np.float32),  # error
+                       np.zeros(nx, dtype=np.float32),  # background
+                       np.zeros(nx, dtype=np.int16),    # mask
+                       )
+                spec_lst.append(row)
+                aper += 1
+
+            spec_lst = np.array(spec_lst, dtype=echelle_spectype)
+            
+            hdulst = fits.HDUList([fits.PrimaryHDU(header=header),
+                                   fits.BinTableHDU(data=spec_lst),
+                                   ])
+            hdulst.writeto('spec_{}.fits'.format(fileid), overwrite=True)
+
+            self.echelle_arclamp[fileid] = spec_lst
+
+    def ident_echelle_wavelength(self):
+        self.echelle_wave = {}
+
+        index_file = os.path.join(os.path.dirname(__file__),
+                                  'data/calib/wlcalib_yfosc.dat')
+
+
+        wlcalib_result_lst = {}
+
+        for logitem in self.logtable:
+            if logitem['mode']!='echelle' or logitem['datatype']!='LAMP':
+                continue
+            if logitem['fileid'] not in self.echelle_arclamp:
+                continue
+
+            fileid = logitem['fileid']
+            lamp   = logitem['object']
+
+            spec = self.echelle_arclamp[fileid]
+
+            ref_spec, linelist = select_calib_from_database(index_file,
+                                lamp = lamp,
+                                mode = logitem['mode'],
+                                config = logitem['config'],
+                                dateobs = logitem['dateobs'],
+                                )
+
+            linelist = linelist['aperture', 'order', 'wavelength', 'element', 'ion']
+
+            result = find_echelle_wavelength(spec, ref_spec, (-50,50), linelist,
+                                             window=15, halfwidth=1.8,
+                                             xdeg=4, ydeg=3, clipping=3,
+                                             q_threshold=10)
+
+            # save ccf figure
+            fig_ccf = result['fig_ccf']
+            figname = 'wlccf_{}.png'.format(fileid)
+            figfilename = os.path.join(self.figpath, figname)
+            fig_ccf.savefig(figfilename)
+            plt.close(fig_ccf)
+
+            # save line-by-line fitting figures
+            fig_lbl_lst = result['fig_fitlbl']
+            for ifig, fig_lbl in enumerate(fig_lbl_lst):
+                figname = 'linefit_lbl_{}_{:02d}.png'.format(
+                            fileid, ifig+1)
+                figfilename = os.path.join(self.figpath, figname)
+                fig_lbl.savefig(figfilename)
+                plt.close(fig_lbl)
+
+            # save wavelength solution figure
+            fig_sol = result['fig_solution']
+            title = '{} ({})'.format(fileid, lamp)
+            fig_sol.suptitle(title)
+            figname = 'wlcalib_{}.png'.format(fileid)
+            figfilename = os.path.join('./', figname)
+            fig_sol.savefig(figfilename)
+            plt.close(fig_sol)
+
+            wlcalib_result_lst[fileid] = result
+
+        ## pick up the best result
+        fileid_lst  = []
+        norders_lst = []
+        nlines_lst  = []
+        std_lst     = []
+        for fileid, result in sorted(wlcalib_result_lst.items()):
+            fileid_lst.append(fileid)
+            norders_lst.append(result['norders'])
+            nlines_lst.append(result['nlines'])
+            std_lst.append(result['std'])
+
+        std_lst = np.array(std_lst)
+
+        # find the calibfile with the most number of orders, lines, and least
+        # std
+        tab = Table()
+        tab.add_column(fileid_lst, name='fileid')
+        tab.add_column(norders_lst, name='norders')
+        tab.add_column(nlines_lst, name='nlines')
+        tab.add_column(std_lst, name='std')
+        tab.add_column(1/std_lst, name='r_std')
+        tab.sort(['norders', 'nlines', 'r_std'])
+
+        # select the fileid with the largest number of orders
+        adopted_fileid = tab[-1]['fileid']
+        self.echelle_wave = wlcalib_result_lst[adopted_fileid]['wavelength']
+
+    def extract_echelle_targets(self):
+        func = lambda item: item['datatype']=='EXPOSE' and item['mode']=='echelle'
+        logitem_lst = list(filter(func, self.logtable))
+        for logitem in logitem_lst:
+            fileid = logitem['fileid']
+            print('* FileID: {} - 1d spectra extraction'.format(fileid))
+            self.extract_echelle(logitem)
+
+    def extract_echelle(self, logitem):
+
+        ccdconf = self.get_ccdconf(logitem)
+        conf = self.get_conf(logitem)
+
+        fileid = logitem['fileid']
+        filename = self.fileid_to_filename(fileid)
+        data, header = fits.getdata(filename, header=True)
+        data = correct_overscan(data)
+
+        bias_data = self.bias[ccdconf]
+        data = data - bias_data
+        print('  - Bias corrected. mean={:.2f}'.format(bias_data.mean()))
+
+        # trim the image
+        # 2023 data:
+        #data = data[:, 200:-800]
+        # 2026 data:
+        data = data[:, 900:-100]
+
+        # trim again
+        data = data[1650:4250, :]
+
+        # rotate image
+        data = data.T
+
+        data = data / self.echelle_sens[conf]
+        print('  - Flat corrected.')
+
+        ny, nx = data.shape
+        allx = np.arange(nx)
+        ally = np.arange(ny)
+        yy, xx = np.mgrid[:ny:, :nx:]
+
+        echelle_coeff_lst = self.echelle_coeff_lst[conf]
+        echelle_goodmask  = self.echelle_goodmask[conf]
+
+        order_mask = np.zeros_like(data, dtype=bool)
+
+        win = 16
+        for coeff in echelle_coeff_lst:
+            cen_lst = np.polyval(coeff, allx)
+            mask = (yy<cen_lst+win) * (yy>cen_lst-win)
+            order_mask += mask
+
+        background = np.zeros_like(data, dtype=np.float32)
+        fig = plt.figure()
+        ax = fig.gca()
+        for x in allx:
+            section = data[:, x]
+            m = order_mask[:, x]
+
+            xdata = ally[~m]
+            ydata = section[~m]
+
+            mask = np.ones_like(xdata, dtype=bool)
+            for i in range(5):
+                c = np.polyfit(xdata[mask], ydata[mask], deg=3)
+                yfit = np.polyval(c, xdata)
+                res_lst = ydata - yfit
+                std = res_lst[mask].std()
+                newmask = (res_lst > -3*std) * (res_lst < 3*std)
+                if newmask.sum()==mask.sum():
+                    break
+                mask = newmask
+            background[:, x] = np.polyval(c, ally)
+
+            if x%100==0:
+                color = 'C{}'.format(x%99%10)
+                ax.plot(ally[~m], section[~m]+x/5, '-',
+                        lw=0.5, alpha=0.2, c=color)
+                ax.plot(ally[~m][mask], section[~m][mask]+x/5, '-',
+                        lw=0.5, alpha=1, c=color)
+                ax.plot(ally, np.polyval(c, ally)+x/5, '--',
+                        lw=0.5, c=color)
+
+        background = median_filter(background, size=(9,5), mode='nearest')
+        background = savgol_filter_2d(background, window_length=(21, 51),
+                        order=3, mode='nearest')
+
+        bkgdata = data*(~order_mask)
+
+        # generate background figure
+        fig1 = plt.figure(figsize=(15, 6), dpi=200)
+        ax1  = fig1.add_axes([0.06, 0.13, 0.44, 0.87])
+        ax2  = fig1.add_axes([0.53, 0.13, 0.44, 0.87])
+        ax1c = fig1.add_axes([0.06, 0.1, 0.44, 0.02])
+        ax2c = fig1.add_axes([0.53, 0.1, 0.44, 0.02])
+        #ax1.imshow(bkgdata, vmin=np.percentile(bkgdata, 5),
+        #                    vmax=np.percentile(bkgdata, 95))
+        cax1 = ax1.imshow(data, cmap='gray', origin='lower',
+                        vmin=np.percentile(data, 1),
+                        vmax=np.percentile(data, 95))
+        bbox = ax1.get_position()
+        #ax1c.set_position([0.92, bbox.y0, 0.02, bbox.height])
+        fig1.colorbar(cax1, cax=ax1c, orientation='horizontal')
+        for coeff in echelle_coeff_lst:
+            cen_lst = np.polyval(coeff, allx)
+            upper = cen_lst + win
+            m = (upper>0)*(upper<ny)
+            ax1.plot(allx[m], upper[m], '-', lw=0.4, c='C0')
+            lower = cen_lst - win
+            m = (lower>0)*(lower<ny)
+            ax1.plot(allx[m], lower[m], '-', lw=0.4, c='C0')
+        ax1.set_xlim(0, nx-1)
+        ax1.set_ylim(0, ny-1)
+        cax2 = ax2.imshow(background, cmap='gray', origin='lower')
+        bbox = ax2.get_position()
+        #ax2c.set_position([0.92, bbox.y0, 0.02, bbox.height])
+        cax2 = fig1.colorbar(cax2, cax=ax2c, orientation='horizontal')
+        ax1.set_xlabel('X (pixel)')
+        ax1.set_ylabel('Y (pixel)')
+        ax2.set_xlabel('X (pixel)')
+        #ax2.set_ylabel('Y (pixel)')
+        ax2.set_yticklabels([])
+        fig1.suptitle('Background for {} ({})'.format(fileid, logitem['object']))
+        figname = 'background_{}.png'.format(fileid)
+        fig1.savefig(figname)
+        plt.close(fig1)
+
+        # correct background
+        data = data - background
+        print('  - Background corrected. mean={:.2f}'.format(background.mean()))
+        
+        # get datatype of echelle spectra
+        echelle_spectype = get_echelle_spectype(nx)
+
+        # extract 1d sepectra
+
+        spec_lst = []
+        aper = 0
+        for iorder, coeff in enumerate(echelle_coeff_lst):
+            win = 14
+            if not echelle_goodmask[iorder]:
+                continue
+
+            cen_lst = np.polyval(coeff, allx)
+            mask = (yy<cen_lst+win)*(yy>cen_lst-win)
+            spec = (data*mask).sum(axis=0)
+            bkgspec = (background*mask).sum(axis=0)
+
+            if aper not in self.echelle_wave:
+                # aper excess the range of echelle_wave
+                aper += 1
+                continue
+
+            order, wave = self.echelle_wave[aper]
+
+            # pack to table
+            row = (aper, order,
+                   allx,                            # x
+                   cen_lst,                         # y
+                   wave,                            # wavelength
+                   spec,                            # flux
+                   np.zeros(nx, dtype=np.float32),  # error
+                   bkgspec,                         # background
+                   np.zeros(nx, dtype=np.int16),    # mask
+                   )
+            spec_lst.append(row)
+            aper += 1
+
+        spec_lst = np.array(spec_lst, dtype=echelle_spectype)
+
+        hdulst = fits.HDUList([fits.PrimaryHDU(header=header),
+                               fits.BinTableHDU(data=spec_lst),
+                               ])
+        filename = os.path.join(self.odspath,
+                                'spec_{}.fits'.format(fileid))
+        hdulst.writeto(filename, overwrite=True)
+        print('  - 1D spectra saved as {}'.format(filename))
 
 
     def plot_bias(self, show=True, figname=None):
