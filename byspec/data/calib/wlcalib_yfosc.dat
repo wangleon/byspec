@@ -1,4 +1,5 @@
-           fileid object  exptime                 dateobs     mode config  slit binning gain rdspeed    rms ntotal nused                              md5
------------------ ------ -------- ----------------------- -------- ------ ----- ------- ---- ------- ------ ------ ----- --------------------------------
-20230520-0146-e00   HeNe   20.156 2023-05-20T17:35:01.562 longslit grism3 1.81"     1x1  1.1  500kps  0.360     47    43 cf0417af9db653d9a9c11d3dfe2e0e73
-20230523-0195-e00   HeNe   21.059 2023-05-23T18:02:25.990 longslit grism3 1.81"     1x1  1.1  500kps  0.308     47    44 939962dc7f1b458ee723bb5087aa59ba
+           fileid object  exptime                 dateobs     mode   config  slit binning gain rdspeed     rms ntotal nused                              md5
+----------------- ------ -------- ----------------------- -------- -------- ----- ------- ---- ------- ------- ------ ----- --------------------------------
+20230520-0146-e00   HeNe   20.156 2023-05-20T17:35:01.562 longslit   grism3 1.81"     1x1  1.1  500kps  0.360     47     43 cf0417af9db653d9a9c11d3dfe2e0e73
+20230523-0195-e00   HeNe   21.059 2023-05-23T18:02:25.990 longslit   grism3 1.81"     1x1  1.1  500kps  0.308     47     44 939962dc7f1b458ee723bb5087aa59ba
+20261028-0245-e00   HeNe   91.063 2026-10-28T17:46:43.942  echelle echelle9 0.80"     1x1  1.2  500kps  0.0896   138    134 1d5e2857408794b6a00212e44ca31bc3
